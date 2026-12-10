@@ -34,6 +34,11 @@ extern "C" {
     static UIApplicationLaunchOptionsURLKey: ObjcId;
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFBooleanTrue: ObjcId;
+}
+
 static OPENED_URLS: Mutex<VecDeque<(usize, bool)>> = Mutex::new(VecDeque::new());
 static IOS_DIAGNOSTIC_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static IOS_DIAGNOSTICS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -180,12 +185,15 @@ struct MainThreadState {
 
 struct IosDisplay {
     view: ObjcId,
-    view_ctrl: ObjcId,
+    // CADisplayLink for OpenGL, MTKView for Metal. Both implement setPaused:.
+    frame_driver: ObjcId,
     _textfield_dlg: ObjcId,
     textfield: ObjcId,
     ime_enabled: bool,
     gfx_api: conf::AppleGfxApi,
     frame_pacing_applied: Option<crate::FramePacing>,
+    // Measure 60 delivered display-link intervals once per pacing change or resume.
+    callback_sample: Option<(u32, f64)>,
     base_content_scale: Option<f64>,
 
     event_handler: Option<Box<dyn EventHandler>>,
@@ -254,6 +262,8 @@ unsafe impl Send for Message {}
 
 thread_local! {
     static MESSAGES_TX: RefCell<Option<mpsc::Sender<Message>>> = const { RefCell::new(None) };
+    // UIKit can resign active before an already queued Resume is delivered.
+    static ACTIVE_FRAME_DRIVER: Cell<ObjcId> = const { Cell::new(nil) };
 }
 
 fn send_message(message: Message) {
@@ -263,13 +273,17 @@ fn send_message(message: Message) {
     })
 }
 
-unsafe fn requested_ios_fps(mode: crate::FramePacing) -> i32 {
-    match mode {
-        crate::FramePacing::Target(fps) => i32::from(fps.max(1)),
-        crate::FramePacing::Unlimited => {
-            let screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
-            msg_send![screen, maximumFramesPerSecond]
-        }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CAFrameRateRange {
+    minimum: f32,
+    maximum: f32,
+    preferred: f32,
+}
+
+unsafe impl Encode for CAFrameRateRange {
+    fn encode() -> Encoding {
+        unsafe { Encoding::from_str("{CAFrameRateRange=fff}") }
     }
 }
 
@@ -278,27 +292,60 @@ unsafe fn apply_frame_pacing(payload: &mut IosDisplay) {
     if payload.frame_pacing_applied == Some(requested) {
         return;
     }
-    let fps = requested_ios_fps(requested).max(1);
-    match payload.gfx_api {
-        AppleGfxApi::OpenGl => {
-            msg_send_![payload.view_ctrl, setPreferredFramesPerSecond: fps];
-        }
-        AppleGfxApi::Metal => {
-            msg_send_![payload.view, setPreferredFramesPerSecond: fps];
-        }
+    let window: ObjcId = msg_send![payload.view, window];
+    let screen: ObjcId = msg_send![window, screen];
+    let maximum: isize = msg_send![screen, maximumFramesPerSecond];
+    if maximum <= 0 {
+        return; // The view hasn't been attached to a screen yet.
+    }
+    let fps = match requested {
+        crate::FramePacing::Target(fps) => (fps.max(1) as isize).min(maximum),
+        crate::FramePacing::Unlimited => maximum,
+    };
+    let driver = payload.frame_driver;
+    let supports_range: BOOL =
+        msg_send![driver, respondsToSelector: sel!(setPreferredFrameRateRange:)];
+    if payload.gfx_api == AppleGfxApi::OpenGl && supports_range == YES {
+        // Apple's high-motion range is 80..120 on ProMotion. A 60 FPS
+        // preference must also set the upper bound to 60.
+        let range = CAFrameRateRange {
+            minimum: fps.min(80) as f32,
+            maximum: fps as f32,
+            preferred: fps as f32,
+        };
+        let () = msg_send![driver, setPreferredFrameRateRange: range];
+    } else {
+        let () = msg_send![driver, setPreferredFramesPerSecond: fps];
     }
     payload.frame_pacing_applied = Some(requested);
-    eprintln!("[frame-pacing] iOS requested {requested:?}, preferred {fps}");
+    if payload.gfx_api == AppleGfxApi::OpenGl {
+        payload.callback_sample = Some((0, 0.0));
+    }
+    eprintln!("[frame-pacing] iOS {:?}, screen maximum {maximum} Hz, requested {requested:?}, preferred {fps} FPS", payload.gfx_api);
 }
 
-unsafe fn set_native_loop_paused(payload: &IosDisplay, paused: bool) {
-    match payload.gfx_api {
-        AppleGfxApi::OpenGl => {
-            msg_send_![payload.view_ctrl, setPaused: paused];
+extern "C" fn display_link_did_fire(view: &Object, _: Sel, link: ObjcId) {
+    unsafe {
+        let payload = get_window_payload(view);
+        if let Some((count, start)) = &mut payload.callback_sample {
+            if *count == 0 {
+                *start = msg_send![link, timestamp];
+            }
+            if *count == 60 {
+                let end: f64 = msg_send![link, timestamp];
+                if end > *start {
+                    eprintln!(
+                        "[frame-pacing] iOS display callbacks {:.1} Hz",
+                        60.0 / (end - *start)
+                    );
+                }
+                payload.callback_sample = None;
+            } else {
+                *count += 1;
+            }
         }
-        AppleGfxApi::Metal => {
-            msg_send_![payload.view, setPaused: paused];
-        }
+        // GLKView binds its drawable, calls glkView:drawInRect: and presents.
+        let () = msg_send![view, display];
     }
 }
 
@@ -402,7 +449,6 @@ pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
         let msg = payload.state.lock().unwrap().cur_msg.take().unwrap();
         match msg {
             Message::Pause => {
-                unsafe { set_native_loop_paused(payload, true) };
                 if let Some(handler) = payload.event_handler.as_mut() {
                     handler.window_minimized_event();
                 }
@@ -418,12 +464,27 @@ pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
                 if let Some(handler) = payload.event_handler.as_mut() {
                     handler.window_restored_event();
                 }
-                unsafe { set_native_loop_paused(payload, false) };
-                // Reapply in the first native draw, after UIKit has resumed its display loop.
                 payload.frame_pacing_applied = None;
+                payload.callback_sample = None;
+                if ACTIVE_FRAME_DRIVER.with(Cell::get) == payload.frame_driver {
+                    // Restore the saved request before the first GL display-link tick.
+                    // MTKView reapplies it in its native draw, after MetalKit resumes.
+                    unsafe {
+                        if payload.gfx_api == AppleGfxApi::OpenGl {
+                            apply_frame_pacing(payload);
+                        }
+                        let () = msg_send![payload.frame_driver, setPaused: NO];
+                    }
+                }
             }
             Message::Destroy => {
-                unsafe { set_native_loop_paused(payload, true) };
+                ACTIVE_FRAME_DRIVER.with(|active| active.set(nil));
+                unsafe {
+                    let () = msg_send![payload.frame_driver, setPaused: YES];
+                    if payload.gfx_api == AppleGfxApi::OpenGl {
+                        let () = msg_send![payload.frame_driver, invalidate];
+                    }
+                }
             }
             Message::Wake => {}
             Message::Request(request) => {
@@ -490,6 +551,12 @@ pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
 
     unsafe {
         decl.add_method(sel!(isOpaque), yes as extern "C" fn(&Object, Sel) -> BOOL);
+        if superclass == class!(GLKView) {
+            decl.add_method(
+                sel!(displayLinkDidFire:),
+                display_link_did_fire as extern "C" fn(&Object, Sel, ObjcId),
+            );
+        }
         decl.add_method(
             sel!(touchesBegan: withEvent:),
             touches_began as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
@@ -547,7 +614,7 @@ unsafe fn get_proc_address(name: *const u8) -> Option<unsafe extern "C" fn()> {
 pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
     let mut decl = ClassDecl::new("QuadViewDlg", superclass).unwrap();
 
-    extern "C" fn draw_in_rect(this: &Object, _: Sel, _: ObjcId, _: ObjcId) {
+    fn draw_view(this: &Object) {
         let payload = get_window_payload(this);
         if payload.event_handler.is_none() {
             payload.init_event_handler();
@@ -624,20 +691,22 @@ pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
         // this native draw callback, where GLK has made its context current.
         unsafe { apply_frame_pacing(payload) };
     }
-    // wrapper to make sel! macros happy
-    extern "C" fn draw_in_rect2(this: &Object, s: Sel, o: ObjcId) {
-        draw_in_rect(this, s, o, nil);
+    extern "C" fn draw_in_rect(this: &Object, _: Sel, _: ObjcId, _: NSRect) {
+        draw_view(this);
+    }
+    extern "C" fn draw_in_mtk_view(this: &Object, _: Sel, _: ObjcId) {
+        draw_view(this);
     }
 
     unsafe {
         decl.add_method(
             sel!(glkView: drawInRect:),
-            draw_in_rect as extern "C" fn(&Object, Sel, ObjcId, ObjcId),
+            draw_in_rect as extern "C" fn(&Object, Sel, ObjcId, NSRect),
         );
 
         decl.add_method(
             sel!(drawInMTKView:),
-            draw_in_rect2 as extern "C" fn(&Object, Sel, ObjcId),
+            draw_in_mtk_view as extern "C" fn(&Object, Sel, ObjcId),
         );
     }
 
@@ -700,10 +769,6 @@ unsafe fn create_opengl_view(screen_rect: NSRect, _sample_count: i32, high_dpi: 
     let view_ctrl_obj: ObjcId = msg_send![view_ctrl_obj, init];
 
     msg_send_![view_ctrl_obj, setView: glk_view_obj];
-    // Keep GLK's synchronous background pause; Miniquad owns resume and pacing.
-    msg_send_![view_ctrl_obj, setResumeOnDidBecomeActive: NO];
-    msg_send_![view_ctrl_obj, setPreferredFramesPerSecond: 60];
-    msg_send_![view_ctrl_obj, setPaused: YES];
 
     View {
         view: glk_view_obj,
@@ -786,7 +851,8 @@ fn define_view_controller() -> *const Class {
 }
 
 fn define_glk_view_controller() -> *const Class {
-    let superclass = class!(GLKViewController);
+    // GLKViewController would start a second, independently paced render loop.
+    let superclass = class!(UIViewController);
     let mut decl = ClassDecl::new("QuadGLKViewController", superclass).unwrap();
 
     extern "C" fn prefers_status_bar_hidden(_: &Object, _: Sel) -> BOOL {
@@ -917,14 +983,40 @@ unsafe fn initialize_ios_display(window_obj: ObjcId, screen_rect: NSRect) -> boo
         cur_msg: None,
     }));
 
+    let frame_driver = if conf.platform.apple_gfx_api == AppleGfxApi::OpenGl {
+        let bundle: ObjcId = msg_send![class!(NSBundle), mainBundle];
+        let key = apple_util::str_to_nsstring("CADisableMinimumFrameDurationOnPhone");
+        let value: ObjcId = msg_send![bundle, objectForInfoDictionaryKey: key];
+        // Property-list booleans bridge to the CFBoolean singletons.
+        eprintln!(
+            "[frame-pacing] iOS installed bundle high-refresh opt-in: {}",
+            value == kCFBooleanTrue
+        );
+        let screen: ObjcId = msg_send![window_obj, screen];
+        let tick = sel!(displayLinkDidFire:);
+        let mut link: ObjcId = msg_send![screen, displayLinkWithTarget: view.view selector: tick];
+        if link.is_null() {
+            link =
+                msg_send![class!(CADisplayLink), displayLinkWithTarget: view.view selector: tick];
+        }
+        let () = msg_send![link, setPaused: YES];
+        let run_loop: ObjcId = msg_send![class!(NSRunLoop), mainRunLoop];
+        // The run loop retains the link until invalidate. Track touches in common modes.
+        let () = msg_send![link, addToRunLoop: run_loop forMode: NSRunLoopCommonModes];
+        link
+    } else {
+        view.view
+    };
+
     let payload = Box::new(IosDisplay {
         view: view.view,
-        view_ctrl: view.view_ctrl,
+        frame_driver,
         textfield,
         ime_enabled: false,
         _textfield_dlg: textfield_dlg,
         gfx_api: conf.platform.apple_gfx_api,
         frame_pacing_applied: None,
+        callback_sample: None,
         base_content_scale: None,
 
         f: Some(Box::new(f)),
@@ -968,12 +1060,24 @@ fn ios_did_become_active() {
     push_ios_diagnostic("lifecycle.didBecomeActive".to_owned());
     let mut display = native_display().lock().unwrap();
     display.ios_resume_generation = display.ios_resume_generation.wrapping_add(1);
+    let view = display.view;
     drop(display);
 
+    let driver = unsafe { get_window_payload(&*view).frame_driver };
+    ACTIVE_FRAME_DRIVER.with(|active| active.set(driver));
     send_message(Message::Resume);
 }
 
 fn ios_will_resign_active() {
+    // Stop GPU submissions synchronously even if the message pump is busy.
+    ACTIVE_FRAME_DRIVER.with(|active| {
+        let driver = active.replace(nil);
+        if !driver.is_null() {
+            unsafe {
+                let () = msg_send![driver, setPaused: YES];
+            }
+        }
+    });
     push_ios_diagnostic("lifecycle.willResignActive".to_owned());
     send_message(Message::Pause);
 }
