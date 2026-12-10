@@ -167,11 +167,41 @@ pub mod window {
         Box::new(GlContext::new())
     }
 
-    /// The current framebuffer size in pixels
+    /// The window size in display pixels, shared by input and rendering coordinates.
     /// NOTE: [High DPI Rendering](../conf/index.html#high-dpi-rendering)
     pub fn screen_size() -> (f32, f32) {
         let d = native_display().lock().unwrap();
         (d.screen_width as f32, d.screen_height as f32)
+    }
+
+    /// Actual pixel dimensions of the window drawable. May be smaller than
+    /// `screen_size()` when using a native render scale. Window viewports and
+    /// scissors still take coordinates in the same space as window input.
+    pub fn framebuffer_size() -> (u32, u32) {
+        let d = native_display().lock().unwrap();
+        let (w, h) = d.drawable_size.unwrap_or((d.screen_width, d.screen_height));
+        (w.max(0) as u32, h.max(0) as u32)
+    }
+
+    /// Request a native drawable scale in (0, 1]. Returns whether the platform
+    /// accepted the request. Surface changes are asynchronous. Layout, input
+    /// and offscreen render passes retain their own coordinate systems.
+    pub fn set_native_render_scale(scale: f32) -> bool {
+        if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+            return false;
+        }
+        #[cfg(target_os = "android")]
+        {
+            native::android::set_render_scale(scale)
+        }
+        #[cfg(target_os = "ios")]
+        {
+            native::ios::set_render_scale(scale)
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            false
+        }
     }
 
     /// Returns the timestamp at which the active touch began.

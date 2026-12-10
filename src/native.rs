@@ -11,6 +11,8 @@ pub(crate) struct DroppedFiles {
 pub(crate) struct NativeDisplayData {
     pub screen_width: i32,
     pub screen_height: i32,
+    /// Physical default color buffer when it differs from the window's input coordinate space.
+    pub drawable_size: Option<(i32, i32)>,
     pub screen_position: (u32, u32),
     pub dpi_scale: f32,
     pub high_dpi: bool,
@@ -57,6 +59,7 @@ impl NativeDisplayData {
         NativeDisplayData {
             screen_width,
             screen_height,
+            drawable_size: None,
             screen_position: (0, 0),
             dpi_scale: 1.,
             high_dpi: false,

@@ -1249,6 +1249,17 @@ pub trait RenderingBackend {
     /// For depth-only render pass returns empty slice.
     fn render_pass_color_attachments(&self, render_pass: RenderPass) -> &[TextureId];
     fn delete_render_pass(&mut self, render_pass: RenderPass);
+    /// Use a single-sample color pass as the window's backing store until
+    /// `present_scaled_window`. Window viewport and scissor coordinates continue
+    /// to use display pixels. Explicit offscreen passes keep their own dimensions.
+    /// Call between passes, after submitting any buffered draws. If unsupported,
+    /// returns false without changing the target.
+    fn begin_scaled_window(&mut self, _target: RenderPass) -> bool {
+        false
+    }
+    /// Finish the redirected window draws and linearly blit the result to the
+    /// actual window. Call between passes with the source target still alive.
+    fn present_scaled_window(&mut self) {}
     fn new_pipeline(
         &mut self,
         buffer_layout: &[BufferLayout],

@@ -664,6 +664,11 @@ gl_loader!(
     fn glPolygonMode(face: GLenum, mode: GLenum) -> ()
 );
 
+pub(crate) fn framebuffer_blit_available() -> bool {
+    let blit = unsafe { __pfns::glBlitFramebuffer };
+    blit.is_some()
+}
+
 // note that glGetString only works after first glSwapBuffer,
 // not just after context creation
 pub unsafe fn is_gl2() -> bool {

@@ -60,6 +60,7 @@ enum Message {
     SurfaceChanged {
         width: i32,
         height: i32,
+        buffer: (i32, i32),
     },
     SurfaceCreated {
         window: *mut ndk_sys::ANativeWindow,
@@ -197,10 +198,12 @@ struct MainThreadState {
     frame_pacing_applied: Option<crate::FramePacing>,
     swappy_swap_warning_logged: bool,
     paused: bool,
+    pending_buffer_size: Option<(i32, i32)>,
 }
 
 impl MainThreadState {
     unsafe fn destroy_surface(&mut self) {
+        self.pending_buffer_size = None;
         self.swappy_window_valid = false;
         self.frame_pacing_applied = None;
         if !self.surface.is_null() {
@@ -272,12 +275,18 @@ impl MainThreadState {
             Message::SurfaceDestroyed => unsafe {
                 self.destroy_surface();
             },
-            Message::SurfaceChanged { width, height } => {
+            Message::SurfaceChanged {
+                width,
+                height,
+                buffer,
+            } => {
                 {
                     let mut d = crate::native_display().lock().unwrap();
                     d.screen_width = width as _;
                     d.screen_height = height as _;
                 }
+                self.pending_buffer_size = Some(buffer);
+                self.update_requested = true;
                 self.event_handler.resize_event(width as _, height as _);
             }
             Message::Touch {
@@ -390,9 +399,39 @@ impl MainThreadState {
     }
 
     fn frame(&mut self) {
-        self.event_handler.update();
-
         if self.surface.is_null() == false {
+            if let Some(expected) = self.pending_buffer_size {
+                // EGL may keep the previous back buffer until the next swap.
+                let mut w = 0;
+                let mut h = 0;
+                let measured = unsafe {
+                    (self.libegl.eglQuerySurface)(
+                        self.egl_display,
+                        self.surface,
+                        egl::EGL_WIDTH as i32,
+                        &mut w,
+                    ) != 0
+                        && (self.libegl.eglQuerySurface)(
+                            self.egl_display,
+                            self.surface,
+                            egl::EGL_HEIGHT as i32,
+                            &mut h,
+                        ) != 0
+                };
+                let size = if measured && w > 0 && h > 0 {
+                    (w, h)
+                } else {
+                    expected
+                };
+                let mut d = crate::native_display().lock().unwrap();
+                d.drawable_size = (size != (d.screen_width, d.screen_height)).then_some(size);
+                if size == expected {
+                    self.pending_buffer_size = None;
+                }
+            }
+        }
+        self.event_handler.update();
+        if !self.surface.is_null() {
             self.update_requested = false;
             self.event_handler.draw();
 
@@ -598,7 +637,7 @@ where
         // sometimes before launching an app android will show a permission dialog
         // it is important to create GL context only after a first SurfaceChanged
         let mut window: *mut ndk_sys::ANativeWindow = std::ptr::null_mut();
-        let (screen_width, screen_height) = loop {
+        let (screen_width, screen_height, buffer_size) = loop {
             match rx.recv() {
                 Ok(Message::SurfaceCreated {
                     window: next_window,
@@ -614,8 +653,12 @@ where
                         window = std::ptr::null_mut();
                     }
                 }
-                Ok(Message::SurfaceChanged { width, height }) if !window.is_null() => {
-                    break (width as f32, height as f32);
+                Ok(Message::SurfaceChanged {
+                    width,
+                    height,
+                    buffer,
+                }) if !window.is_null() => {
+                    break (width, height, buffer);
                 }
                 Ok(Message::Destroy) => {
                     if !window.is_null() {
@@ -699,6 +742,7 @@ where
         let tx_fn = Box::new(move |req| tx.send(Message::Request(req)).unwrap());
         crate::set_or_replace_display(NativeDisplayData {
             high_dpi: conf.high_dpi,
+            drawable_size: (buffer_size != (screen_width, screen_height)).then_some(buffer_size),
             blocking_event_loop: conf.platform.blocking_event_loop,
             ..NativeDisplayData::new(screen_width as _, screen_height as _, tx_fn, clipboard)
         });
@@ -727,6 +771,7 @@ where
             frame_pacing_applied: None,
             swappy_swap_warning_logged: false,
             paused: false,
+            pending_buffer_size: Some(buffer_size),
         };
 
         let rx_timeout = conf
@@ -874,7 +919,56 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceChanged(
     send_message(Message::SurfaceChanged {
         width: width as _,
         height: height as _,
+        buffer: (width, height),
     });
+}
+
+#[no_mangle]
+extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceSized(
+    _: *mut ndk_sys::JNIEnv,
+    _: ndk_sys::jobject,
+    width: ndk_sys::jint,
+    height: ndk_sys::jint,
+    buffer_width: ndk_sys::jint,
+    buffer_height: ndk_sys::jint,
+) {
+    if width > 0 && height > 0 && buffer_width > 0 && buffer_height > 0 {
+        send_message(Message::SurfaceChanged {
+            width,
+            height,
+            buffer: (buffer_width, buffer_height),
+        });
+    }
+}
+
+pub(crate) fn set_render_scale(scale: f32) -> bool {
+    // Custom activities built against the older Java template may omit this optional bridge.
+    unsafe {
+        let env = attach_jni_env();
+        let jni = &**env;
+        let class = jni.GetObjectClass.unwrap()(env, ACTIVITY);
+        if class.is_null() {
+            jni.ExceptionClear.unwrap()(env);
+            return false;
+        }
+        let method = jni.GetMethodID.unwrap()(
+            env,
+            class,
+            b"setRenderScale\0".as_ptr().cast(),
+            b"(F)V\0".as_ptr().cast(),
+        );
+        jni.DeleteLocalRef.unwrap()(env, class);
+        if method.is_null() {
+            jni.ExceptionClear.unwrap()(env);
+            return false;
+        }
+        jni.CallVoidMethodA.unwrap()(env, ACTIVITY, method, &ndk_sys::jvalue { f: scale });
+        if jni.ExceptionCheck.unwrap()(env) != 0 {
+            jni.ExceptionClear.unwrap()(env);
+            return false;
+        }
+        true
+    }
 }
 
 #[no_mangle]

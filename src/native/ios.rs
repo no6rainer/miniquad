@@ -19,11 +19,11 @@ use {
         window::{self, ImeEvent},
     },
     std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::VecDeque,
         os::raw::c_void,
         sync::{
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicU32, AtomicU64, Ordering},
             mpsc, Arc, Mutex,
         },
         thread::{self},
@@ -37,6 +37,23 @@ extern "C" {
 static OPENED_URLS: Mutex<VecDeque<(usize, bool)>> = Mutex::new(VecDeque::new());
 static IOS_DIAGNOSTIC_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static IOS_DIAGNOSTICS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+static REQUESTED_DRAWABLE_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+thread_local! {
+    static DRAWABLE_FRAMEBUFFER: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+pub(crate) fn set_render_scale(scale: f32) -> bool {
+    if window::apple_gfx_api() != AppleGfxApi::OpenGl {
+        return false;
+    }
+    REQUESTED_DRAWABLE_SCALE.store(scale.to_bits(), Ordering::Relaxed);
+    true
+}
+
+pub(crate) fn drawable_framebuffer() -> Option<u32> {
+    DRAWABLE_FRAMEBUFFER.with(Cell::get)
+}
 
 const MAX_IOS_DIAGNOSTICS: usize = 12;
 
@@ -169,6 +186,7 @@ struct IosDisplay {
     ime_enabled: bool,
     gfx_api: conf::AppleGfxApi,
     frame_pacing_applied: Option<crate::FramePacing>,
+    base_content_scale: Option<f64>,
 
     event_handler: Option<Box<dyn EventHandler>>,
     _gles2: bool,
@@ -314,7 +332,9 @@ pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
                     ios_pos.x *= scale;
                     ios_pos.y *= scale;
                 } else {
-                    let content_scale_factor: f64 = msg_send![this, contentScaleFactor];
+                    let content_scale_factor: f64 = payload
+                        .base_content_scale
+                        .unwrap_or_else(|| msg_send![this, contentScaleFactor]);
                     ios_pos.x *= content_scale_factor;
                     ios_pos.y *= content_scale_factor;
                 }
@@ -534,32 +554,58 @@ pub fn define_glk_or_mtk_view_dlg(superclass: &Class) -> *const Class {
         }
 
         let main_screen: ObjcId = unsafe { msg_send![class!(UIScreen), mainScreen] };
-        let screen_rect: NSRect = unsafe { msg_send![main_screen, bounds] };
+        let screen_rect: NSRect = unsafe { msg_send![payload.view, bounds] };
         let high_dpi = native_display().lock().unwrap().high_dpi;
 
-        let (screen_width, screen_height) = if high_dpi {
-            let scale: f64 = unsafe { msg_send![main_screen, scale] };
-
-            (
-                (screen_rect.size.width * scale) as i32,
-                (screen_rect.size.height * scale) as i32,
-            )
+        let content_scale: f64 = unsafe { msg_send![payload.view, contentScaleFactor] };
+        let layout_scale: f64 = if high_dpi {
+            unsafe { msg_send![main_screen, scale] }
         } else {
-            let content_scale_factor: f64 = unsafe { msg_send![payload.view, contentScaleFactor] };
-            (
-                (screen_rect.size.width * content_scale_factor) as i32,
-                (screen_rect.size.height * content_scale_factor) as i32,
-            )
+            payload.base_content_scale.unwrap_or(content_scale)
         };
-
-        if native_display().lock().unwrap().screen_width != screen_width
-            || native_display().lock().unwrap().screen_height != screen_height
+        let screen_width = (screen_rect.size.width * layout_scale).round() as i32;
+        let screen_height = (screen_rect.size.height * layout_scale).round() as i32;
+        let scale = f64::from(f32::from_bits(
+            REQUESTED_DRAWABLE_SCALE.load(Ordering::Relaxed),
+        ));
+        let mut buffer = None;
+        if payload.gfx_api == AppleGfxApi::OpenGl
+            && (scale != 1.0 || payload.base_content_scale.is_some())
         {
-            {
-                let mut d = native_display().lock().unwrap();
-                d.screen_width = screen_width;
-                d.screen_height = screen_height;
+            payload.base_content_scale = Some(layout_scale);
+            let shortest = screen_rect.size.width.min(screen_rect.size.height);
+            if shortest <= 0.0 {
+                return;
             }
+            let desired = (layout_scale * scale).max(1.0 / shortest);
+            unsafe {
+                if (content_scale - desired).abs() > 0.00001 {
+                    msg_send_![payload.view, setContentScaleFactor: desired];
+                    msg_send_![payload.view, deleteDrawable];
+                    msg_send_![payload.view, bindDrawable];
+                }
+                let w: isize = msg_send![payload.view, drawableWidth];
+                let h: isize = msg_send![payload.view, drawableHeight];
+                if w <= 0 || h <= 0 {
+                    return;
+                }
+                buffer = Some((w as i32, h as i32))
+                    .filter(|size| *size != (screen_width, screen_height));
+                // GLKit owns this FBO and can replace its name on resize or resume.
+                let mut fb = 0;
+                crate::gl::glGetIntegerv(crate::gl::GL_FRAMEBUFFER_BINDING, &mut fb);
+                DRAWABLE_FRAMEBUFFER.with(|slot| slot.set(Some(fb as u32)));
+            }
+        }
+        let resized = {
+            let mut d = native_display().lock().unwrap();
+            let resized = (d.screen_width, d.screen_height) != (screen_width, screen_height);
+            d.screen_width = screen_width;
+            d.screen_height = screen_height;
+            d.drawable_size = buffer;
+            resized
+        };
+        if resized {
             send_message(Message::Resize {
                 width: screen_width,
                 height: screen_height,
@@ -879,6 +925,7 @@ unsafe fn initialize_ios_display(window_obj: ObjcId, screen_rect: NSRect) -> boo
         _textfield_dlg: textfield_dlg,
         gfx_api: conf.platform.apple_gfx_api,
         frame_pacing_applied: None,
+        base_content_scale: None,
 
         f: Some(Box::new(f)),
         event_handler: None,

@@ -510,6 +510,40 @@ impl Textures {
         }
     }
 }
+#[derive(Clone, Copy)]
+struct ScaledWindow {
+    pass: RenderPass,
+    framebuffer: GLuint,
+    size: (i32, i32),
+}
+
+#[derive(Clone, Copy)]
+struct DrawableScale {
+    window: (i32, i32),
+    buffer: (i32, i32),
+}
+
+impl DrawableScale {
+    fn rect(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        if (x, y) == (0, 0) && (w, h) == self.window {
+            return (0, 0, self.buffer.0, self.buffer.1);
+        }
+        let edge = |v: i32, src: i32, dst: i32| {
+            (f64::from(v) * f64::from(dst) / f64::from(src)).round() as i32
+        };
+        let left = edge(x, self.window.0, self.buffer.0);
+        let bottom = edge(y, self.window.1, self.buffer.1);
+        let right = edge(x.saturating_add(w), self.window.0, self.buffer.0);
+        let top = edge(y.saturating_add(h), self.window.1, self.buffer.1);
+        (
+            left,
+            bottom,
+            right.saturating_sub(left),
+            top.saturating_sub(bottom),
+        )
+    }
+}
+
 pub struct GlContext {
     shaders: ResourceManager<ShaderInternal>,
     pipelines: ResourceManager<PipelineInternal>,
@@ -517,6 +551,9 @@ pub struct GlContext {
     buffers: ResourceManager<Buffer>,
     textures: Textures,
     default_framebuffer: GLuint,
+    scaled_window: Option<ScaledWindow>,
+    drawable_scale: Option<DrawableScale>,
+    window_multisampled: Option<bool>,
     pub(crate) cache: GlCache,
     pub(crate) info: ContextInfo,
 }
@@ -542,6 +579,9 @@ impl GlContext {
             let info = gl_info();
             GlContext {
                 default_framebuffer,
+                scaled_window: None,
+                drawable_scale: None,
+                window_multisampled: None,
                 shaders: ResourceManager::default(),
                 pipelines: ResourceManager::default(),
                 passes: ResourceManager::default(),
@@ -692,6 +732,21 @@ pub fn load_shader(shader_type: GLenum, source: &str) -> Result<GLuint, ShaderEr
 }
 
 impl GlContext {
+    fn native_window_framebuffer(&self) -> GLuint {
+        #[cfg(target_os = "ios")]
+        if let Some(id) = crate::native::ios::drawable_framebuffer() {
+            return id;
+        }
+        self.default_framebuffer
+    }
+
+    fn window_framebuffer(&self) -> GLuint {
+        self.scaled_window.map_or_else(
+            || self.native_window_framebuffer(),
+            |target| target.framebuffer,
+        )
+    }
+
     fn set_blend(&mut self, color_blend: Option<BlendState>, alpha_blend: Option<BlendState>) {
         if color_blend.is_none() && alpha_blend.is_some() {
             panic!("AlphaBlend without ColorBlend");
@@ -1145,7 +1200,7 @@ impl RenderingBackend for GlContext {
                     glDrawBuffers(1, attachments.as_ptr() as _);
                 }
             }
-            glBindFramebuffer(GL_FRAMEBUFFER, self.default_framebuffer);
+            glBindFramebuffer(GL_FRAMEBUFFER, self.window_framebuffer());
         }
         let pass = RenderPassInternal {
             gl_fb,
@@ -1161,6 +1216,11 @@ impl RenderingBackend for GlContext {
     }
     fn delete_render_pass(&mut self, render_pass: RenderPass) {
         let pass_id = render_pass.0;
+        if self.scaled_window.is_some_and(|w| w.pass == render_pass) {
+            self.scaled_window = None;
+            self.drawable_scale = None;
+            unsafe { glBindFramebuffer(GL_FRAMEBUFFER, self.native_window_framebuffer()) };
+        }
 
         let render_pass = self.passes.remove(pass_id);
 
@@ -1430,6 +1490,9 @@ impl RenderingBackend for GlContext {
     /// Set a new viewport rectangle.
     /// Should be applied after begin_pass.
     fn apply_viewport(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let (x, y, w, h) = self
+            .drawable_scale
+            .map_or((x, y, w, h), |s| s.rect(x, y, w, h));
         unsafe {
             glViewport(x, y, w, h);
         }
@@ -1438,6 +1501,9 @@ impl RenderingBackend for GlContext {
     /// Set a new scissor rectangle.
     /// Should be applied after begin_pass.
     fn apply_scissor_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let (x, y, w, h) = self
+            .drawable_scale
+            .map_or((x, y, w, h), |s| s.rect(x, y, w, h));
         unsafe {
             glScissor(x, y, w, h);
         }
@@ -1633,17 +1699,88 @@ impl RenderingBackend for GlContext {
         self.begin_pass(None, action);
     }
 
+    fn begin_scaled_window(&mut self, target: RenderPass) -> bool {
+        if !self.info.features.resolve_attachments
+            || self.scaled_window.is_some()
+            || self.cache.cur_pass.is_some()
+        {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !gl::framebuffer_blit_available() {
+            return false;
+        }
+        if *self.window_multisampled.get_or_insert_with(|| unsafe {
+            let mut samples = 0;
+            glGetIntegerv(0x80A8 /* GL_SAMPLE_BUFFERS */, &mut samples);
+            samples > 0
+        }) {
+            return false;
+        }
+        let pass = &self.passes[target.0];
+        if pass.resolves.is_some() || pass.color_textures.len() != 1 {
+            return false;
+        }
+        let params = self.textures.get(pass.color_textures[0]).params;
+        if params.sample_count > 1 || params.width == 0 || params.height == 0 {
+            return false;
+        }
+        self.scaled_window = Some(ScaledWindow {
+            pass: target,
+            framebuffer: pass.gl_fb,
+            size: (params.width as i32, params.height as i32),
+        });
+        unsafe {
+            glBindFramebuffer(GL_FRAMEBUFFER, pass.gl_fb);
+        }
+        true
+    }
+
+    fn present_scaled_window(&mut self) {
+        let Some(target) = self.scaled_window.take() else {
+            return;
+        };
+        let dest = self.native_window_framebuffer();
+        let (width, height) = window::framebuffer_size();
+        self.drawable_scale = None;
+        unsafe {
+            glDisable(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, target.framebuffer);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dest);
+            glBlitFramebuffer(
+                0,
+                0,
+                target.size.0,
+                target.size.1,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                GL_COLOR_BUFFER_BIT,
+                GL_LINEAR,
+            );
+            glBindFramebuffer(GL_FRAMEBUFFER, dest);
+            glViewport(0, 0, width as i32, height as i32);
+            glScissor(0, 0, width as i32, height as i32);
+        }
+    }
+
     fn begin_pass(&mut self, pass: Option<RenderPass>, action: PassAction) {
         self.cache.cur_pass = pass;
+        self.drawable_scale = None;
         let (framebuffer, w, h) = match pass {
             None => {
-                let (screen_width, screen_height) = window::screen_size();
-
-                (
-                    self.default_framebuffer,
-                    screen_width as i32,
-                    screen_height as i32,
-                )
+                let display = crate::native_display().lock().unwrap();
+                let window = (display.screen_width, display.screen_height);
+                let buffer = self
+                    .scaled_window
+                    .map(|t| t.size)
+                    .or(display.drawable_size)
+                    .unwrap_or(window);
+                if window != buffer && window.0 > 0 && window.1 > 0 {
+                    self.drawable_scale = Some(DrawableScale { window, buffer });
+                }
+                (self.window_framebuffer(), buffer.0, buffer.1)
             }
             Some(pass) => {
                 let pass = &self.passes[pass.0];
@@ -1680,6 +1817,7 @@ impl RenderingBackend for GlContext {
     }
 
     fn end_render_pass(&mut self) {
+        self.drawable_scale = None;
         unsafe {
             if let Some(pass) = self.cache.cur_pass.take() {
                 let pass = &self.passes[pass.0];
@@ -1706,7 +1844,7 @@ impl RenderingBackend for GlContext {
                     }
                 }
             }
-            glBindFramebuffer(GL_FRAMEBUFFER, self.default_framebuffer);
+            glBindFramebuffer(GL_FRAMEBUFFER, self.window_framebuffer());
             self.cache.bind_buffer(GL_ARRAY_BUFFER, 0, None);
             self.cache.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, 0, None);
 

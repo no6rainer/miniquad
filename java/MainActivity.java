@@ -51,10 +51,12 @@ class QuadSurface
         SurfaceHolder.Callback {
 
     private volatile boolean imeEnabled;
+    final QuadNative.SurfaceSizing sizing;
     private final BaseInputConnection imeConnection;
 
     public QuadSurface(Context context){
         super(context);
+        sizing = new QuadNative.SurfaceSizing(this);
         getHolder().addCallback(this);
 
         setFocusable(true);
@@ -121,6 +123,7 @@ class QuadSurface
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         Log.i("SAPP", "surfaceDestroyed");
+        sizing.surfaceDestroyed();
         Surface surface = holder.getSurface();
         QuadNative.surfaceOnSurfaceDestroyed(surface);
     }
@@ -131,8 +134,7 @@ class QuadSurface
                                int width,
                                int height) {
         Log.i("SAPP", "surfaceChanged");
-        Surface surface = holder.getSurface();
-        QuadNative.surfaceOnSurfaceChanged(surface, width, height);
+        sizing.surfaceChanged(width, height);
 
     }
 
@@ -328,6 +330,10 @@ public class MainActivity extends Activity {
     //% MAIN_ACTIVITY_BODY
 
     private QuadSurface view;
+
+    public void setRenderScale(float scale) {
+        view.sizing.requestScale(scale);
+    }
 
     static {
         System.loadLibrary("LIBRARY_NAME");
